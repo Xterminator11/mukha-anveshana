@@ -23,11 +23,11 @@ def scan(con, roots, engine, log=print) -> int:
         if row:
             con.execute("DELETE FROM photos WHERE id=?", (row[0],))
         pid = con.execute("INSERT INTO photos(path,mtime,width,height) VALUES(?,?,?,?)", (str(p), mtime, w, h)).lastrowid
-        for (x, y, fw, fh), score, sharp, emb in engine.analyze(rgb):
+        for (x, y, fw, fh), score, sharp, emb, thumb in engine.analyze(rgb):
             if keep_face(fh, h, score, sharp, s):
                 con.execute(
-                    "INSERT INTO faces(photo_id,x,y,w,h,det_score,sharpness,embedding) VALUES(?,?,?,?,?,?,?,?)",
-                    (pid, x / w, y / h, fw / w, fh / h, score, sharp, emb_to_blob(emb)))
+                    "INSERT INTO faces(photo_id,x,y,w,h,det_score,sharpness,embedding,thumb) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (pid, x / w, y / h, fw / w, fh / h, score, sharp, emb_to_blob(emb), thumb))
                 stored += 1
         con.commit()
     return stored

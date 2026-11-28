@@ -43,7 +43,9 @@ struct AvatarView: View {
     var size: CGFloat = 96
     var body: some View {
         Group {
-            if let img = Thumbnails.faceCrop(path: person.avatarPhotoPath, rect: person.avatarRect) {
+            if let d = person.avatarThumb, let img = NSImage(data: d) {
+                Image(nsImage: img).resizable().scaledToFill()
+            } else if let img = Thumbnails.faceCrop(path: person.avatarPhotoPath, rect: person.avatarRect) {
                 Image(nsImage: img).resizable().scaledToFill()
             } else { Color.gray.opacity(0.3) }
         }

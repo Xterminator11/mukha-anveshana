@@ -13,7 +13,7 @@ def iter_images(roots):
 
 def load_rgb(path: Path, max_side: int = 2048) -> np.ndarray:
     """Load JPEG or RAW as RGB uint8, downscaled for speed. RAW uses embedded preview when possible."""
-    from PIL import Image
+    from PIL import Image, ImageOps
     if path.suffix.lower() in RAW_EXTS:
         import rawpy, io
         with rawpy.imread(str(path)) as raw:
@@ -21,8 +21,14 @@ def load_rgb(path: Path, max_side: int = 2048) -> np.ndarray:
                 t = raw.extract_thumb()
                 if t.format == rawpy.ThumbFormat.JPEG:
                     img = Image.open(io.BytesIO(t.data))
+                    had_exif = img.getexif().get(274, 1) != 1
+                    img = ImageOps.exif_transpose(img)
                 else:
                     img = Image.fromarray(t.data)
+                    had_exif = False
+                if not had_exif:  # embedded previews often lack orientation: use the RAW's own flag
+                    img = {3: img.rotate(180), 5: img.rotate(90, expand=True),
+                           6: img.rotate(-90, expand=True)}.get(raw.sizes.flip, img)
             except Exception:
                 img = Image.fromarray(raw.postprocess(use_camera_wb=True, half_size=True))
     else:

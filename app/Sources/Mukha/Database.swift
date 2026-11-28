@@ -8,6 +8,7 @@ struct Person: Identifiable, Hashable {
     var photoCount: Int
     var avatarPhotoPath: String
     var avatarRect: CGRect   // normalized x,y,w,h
+    var avatarThumb: Data?   // pre-cropped face saved by the indexer
     var id: Kind { kind }
 }
 
@@ -48,6 +49,10 @@ final class Database {
             }
         }
     }
+    private func blob(_ st: OpaquePointer, _ c: Int32) -> Data? {
+        guard let p = sqlite3_column_blob(st, c) else { return nil }
+        let n = Int(sqlite3_column_bytes(st, c)); return n > 0 ? Data(bytes: p, count: n) : nil
+    }
     private func text(_ st: OpaquePointer, _ c: Int32) -> String? {
         sqlite3_column_text(st, c).map { String(cString: $0) }
     }
@@ -64,7 +69,8 @@ final class Database {
                 photoCount: Int(sqlite3_column_int(st, 3)),
                 avatarPhotoPath: text(st, 4) ?? "",
                 avatarRect: CGRect(x: sqlite3_column_double(st, 5), y: sqlite3_column_double(st, 6),
-                                   width: sqlite3_column_double(st, 7), height: sqlite3_column_double(st, 8))))
+                                   width: sqlite3_column_double(st, 7), height: sqlite3_column_double(st, 8)),
+                avatarThumb: blob(st, 9)))
         }
         return out
     }
@@ -75,14 +81,15 @@ final class Database {
                (SELECT f2.x FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
                (SELECT f2.y FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
                (SELECT f2.w FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.h FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1)
+               (SELECT f2.h FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
+               (SELECT f2.thumb FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1)
         FROM people p JOIN faces f ON f.person_id=p.id GROUP BY p.id ORDER BY p.name COLLATE NOCASE
         """)
     }
     /// Unnamed groups, biggest first, so the most valuable ones get named first.
     func unnamedClusters() -> [Person] {
         people("""
-        SELECT 0, f.cluster_id, NULL, COUNT(DISTINCT f.photo_id), ph.path, f.x, f.y, f.w, f.h, MAX(f.det_score*f.h)
+        SELECT 0, f.cluster_id, NULL, COUNT(DISTINCT f.photo_id), ph.path, f.x, f.y, f.w, f.h, f.thumb, MAX(f.det_score*f.h)
         FROM faces f JOIN photos ph ON ph.id=f.photo_id
         WHERE f.person_id IS NULL AND f.cluster_id IS NOT NULL
         GROUP BY f.cluster_id

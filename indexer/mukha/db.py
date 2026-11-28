@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS people(
   id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE IF NOT EXISTS faces(
   id INTEGER PRIMARY KEY, photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
-  x REAL, y REAL, w REAL, h REAL, det_score REAL, sharpness REAL,
+  x REAL, y REAL, w REAL, h REAL, det_score REAL, sharpness REAL, thumb BLOB,
   embedding BLOB NOT NULL, cluster_id INTEGER, person_id INTEGER REFERENCES people(id));
 CREATE INDEX IF NOT EXISTS faces_cluster ON faces(cluster_id);
 CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
@@ -25,6 +25,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     con = sqlite3.connect(path)
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
+    try:  # migrate DBs created before face thumbnails existed
+        con.execute("ALTER TABLE faces ADD COLUMN thumb BLOB")
+    except sqlite3.OperationalError:
+        pass
     return con
 
 
