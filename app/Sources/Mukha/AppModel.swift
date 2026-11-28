@@ -11,7 +11,9 @@ final class AppModel: ObservableObject {
     init() {
         let path = ProcessInfo.processInfo.environment["MUKHA_DB"]
             ?? (NSHomeDirectory() + "/Library/Application Support/Mukha/mukha.db")
-        db = try! Database(path: path)
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        do { db = try Database(path: path) } catch { fatalError("Cannot open database at \(path): \(error)") }
+        print("Mukha: using database \(path)")
         reload()
     }
     func reload() { named = db.namedPeople(); unnamed = db.unnamedClusters() }
