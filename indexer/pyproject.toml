@@ -1,0 +1,20 @@
+[project]
+name = "mukha"
+version = "0.1.0"
+description = "Local, private face indexer for photo libraries (JPEG + RAW)"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy",
+  "pillow",
+  "rawpy",            # RAW decoding
+  "opencv-python-headless",
+  "insightface",      # detection + embeddings (runs locally)
+  "onnxruntime",      # CoreML provider used on Apple Silicon
+  "scikit-learn",     # clustering
+]
+[project.optional-dependencies]
+dev = ["pytest"]
+[project.scripts]
+mukha = "mukha.cli:main"
+[tool.setuptools.packages.find]
+include = ["mukha*"]
