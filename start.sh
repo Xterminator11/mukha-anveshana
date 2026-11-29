@@ -27,8 +27,15 @@ if [ "$APP_ONLY" -eq 0 ]; then
   fi
   for f in "${FOLDERS[@]}"; do [ -d "$f" ] || { echo "Not a folder: $f" >&2; exit 1; }; done
 
-  PY=$(command -v python3.12 || command -v python3.11 || command -v python3 || true)
-  [ -n "$PY" ] || { echo "Python not found. Run: brew install python@3.12" >&2; exit 1; }
+  PY=""
+  for c in python3.12 python3.11 python3.13 python3; do
+    p=$(command -v "$c" || true)
+    if [ -n "$p" ] && "$p" -c 'import sys; sys.exit(0 if (3,11) <= sys.version_info < (3,14) else 1)'; then PY="$p"; break; fi
+  done
+  if [ -z "$PY" ]; then
+    echo "Need Python 3.11-3.13 (macOS default is too old). Run: brew install python@3.12" >&2; exit 1
+  fi
+  echo "Using $PY"
   if [ ! -x "$ROOT/indexer/.venv/bin/python" ]; then
     echo "Setting up Python environment (first run only)…"
     "$PY" -m venv "$ROOT/indexer/.venv"
