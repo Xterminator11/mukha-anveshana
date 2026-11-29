@@ -14,7 +14,7 @@ for a in "$@"; do
     --app-only) APP_ONLY=1 ;;
     --reset) RESET=1 ;;
     -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
-    *) FOLDERS+=("${a/#\~/$HOME}") ;;
+    *) a="${a//\\ / }"; a="${a/#\~/$HOME}"; FOLDERS+=("${a%/}") ;;
   esac
 done
 mkdir -p "$DB_DIR"
