@@ -16,8 +16,9 @@ def main():
     if a.cmd == "scan":
         from .faces import FaceEngine
         n = scanmod.scan(con, a.folders, FaceEngine())
-        print(f"stored {n} faces")
+        print("Grouping similar faces…")
         cluster.recluster(con, db.load_settings(con))
+        print("Grouping done.")
     elif a.cmd == "cluster":
         cluster.recluster(con, db.load_settings(con))
     elif a.cmd == "name":
