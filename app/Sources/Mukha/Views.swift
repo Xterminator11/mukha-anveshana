@@ -99,6 +99,10 @@ struct ClusterCard: View {
                 }
             TextField("Name", text: $name).textFieldStyle(.roundedBorder).multilineTextAlignment(.center)
                 .onSubmit { m.name(person, as: name) }
+            // Typing an existing name merges this group into that person (e.g. a side-profile group).
+            if !name.isEmpty, let hit = m.named.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains(name) && $0.name != name }) {
+                Button("Same as \(hit.name ?? "")") { m.name(person, as: hit.name ?? "") }.buttonStyle(.link).font(.caption)
+            }
         }
         .padding(14).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 16))
     }

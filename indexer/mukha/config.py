@@ -12,8 +12,8 @@ RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2"}
 @dataclass
 class Settings:
     strictness: float = 0.5          # admin-panel dial, 0..1
-    cluster_distance: float = 0.55   # cosine distance threshold for grouping
-    auto_assign_distance: float = 0.40  # match to a named person
+    cluster_distance: float = 0.60   # cosine distance threshold for grouping
+    auto_assign_distance: float = 0.45  # match to a named person
 
     @property
     def min_face_ratio(self) -> float:

@@ -27,20 +27,25 @@ def recluster(con, s: Settings) -> None:
     Faces already assigned to a person are never moved.
     """
     named = con.execute("SELECT person_id, embedding FROM faces WHERE person_id IS NOT NULL").fetchall()
-    centroids = {}
-    for pid, blob in named:
-        centroids.setdefault(pid, []).append(blob_to_emb(blob))
-    cents = {p: _norm(np.mean(_norm(np.stack(v)), axis=0)) for p, v in centroids.items()}
+    # Match against EVERY named face (nearest neighbour), not just an average, so once one
+    # side-profile of a person is named, other profiles close to it join automatically.
+    n_pid = np.array([r[0] for r in named], dtype=int)
+    n_emb = _norm(np.stack([blob_to_emb(r[1]) for r in named])) if named else np.zeros((0, 512), np.float32)
 
     rows = con.execute("SELECT id, embedding FROM faces WHERE person_id IS NULL").fetchall()
     rest = []
-    for fid, blob in rows:
-        e = _norm(blob_to_emb(blob))
-        best = min(((1 - float(e @ c), p) for p, c in cents.items()), default=None)
-        if best and best[0] <= s.auto_assign_distance:
-            con.execute("UPDATE faces SET person_id=?, cluster_id=NULL WHERE id=?", (best[1], fid))
-        else:
-            rest.append((fid, e))
+    for start in range(0, len(rows), 2000):
+        chunk = rows[start:start + 2000]
+        E = _norm(np.stack([blob_to_emb(r[1]) for r in chunk]))
+        if len(n_emb):
+            sim = E @ n_emb.T
+            j = sim.argmax(axis=1)
+            dist = 1 - sim[np.arange(len(chunk)), j]
+        for i, (fid, _) in enumerate(chunk):
+            if len(n_emb) and dist[i] <= s.auto_assign_distance:
+                con.execute("UPDATE faces SET person_id=?, cluster_id=NULL WHERE id=?", (int(n_pid[j[i]]), fid))
+            else:
+                rest.append((fid, E[i]))
     if rest:
         labels = cluster_embeddings(np.stack([e for _, e in rest]), s.cluster_distance)
         con.executemany("UPDATE faces SET cluster_id=? WHERE id=?", [(int(l), f) for (f, _), l in zip(rest, labels)])
