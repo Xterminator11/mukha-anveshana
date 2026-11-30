@@ -10,7 +10,9 @@ dependencies = [
   "opencv-python-headless",
   "insightface",      # detection + embeddings (runs locally)
   "onnxruntime",      # CoreML provider used on Apple Silicon
-  "scikit-learn",     # clustering
+  "scikit-learn",     # exact clustering for small libraries
+  "scipy",            # connected components for the kNN-graph clustering
+  "usearch",          # HNSW vector index (arm64 wheels): neighbour search at 400K+ faces
 ]
 [project.optional-dependencies]
 dev = ["pytest"]

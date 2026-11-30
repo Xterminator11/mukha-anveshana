@@ -60,9 +60,10 @@ def scan(con, roots, engine, log=print) -> int:
         pid = con.execute("INSERT INTO photos(path,mtime,width,height) VALUES(?,?,?,?)", (str(p), mtime, w, h)).lastrowid
         for (x, y, fw, fh), score, sharp, emb, thumb in engine.analyze(rgb):
             if keep_face(fh, h, score, sharp, s):
-                con.execute(
-                    "INSERT INTO faces(photo_id,x,y,w,h,det_score,sharpness,embedding,thumb) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (pid, x / w, y / h, fw / w, fh / h, score, sharp, emb_to_blob(emb), thumb))
+                fid = con.execute(
+                    "INSERT INTO faces(photo_id,x,y,w,h,det_score,sharpness,quality) VALUES(?,?,?,?,?,?,?,?)",
+                    (pid, x / w, y / h, fw / w, fh / h, score, sharp, score * fh / h)).lastrowid
+                con.execute("INSERT INTO face_blobs(face_id,embedding,thumb) VALUES(?,?,?)", (fid, emb_to_blob(emb), thumb))
                 stored += 1
         con.commit()
         progress()

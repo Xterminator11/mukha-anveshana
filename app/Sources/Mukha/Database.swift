@@ -20,6 +20,7 @@ final class Database {
     init(path: String) throws {
         guard sqlite3_open(path, &db) == SQLITE_OK else { throw NSError(domain: "db", code: 1) }
         sqlite3_busy_timeout(db, 3000)
+        sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil)
     }
     deinit { sqlite3_close(db) }
 
@@ -61,7 +62,7 @@ final class Database {
     private func people(_ sql: String) -> [Person] {
         var out: [Person] = []
         rows(sql) { st in
-            let isNamed = sqlite3_column_int(st, 0) == 1
+            let isNamed = sqlite3_column_int(st, 0) == 1  // kind: 1 = named person
             let key = Int(sqlite3_column_int64(st, 1))
             out.append(Person(
                 kind: isNamed ? .named(key) : .cluster(key),
@@ -74,27 +75,23 @@ final class Database {
         }
         return out
     }
+    /// Both grids read the indexer-maintained `group_summary` table, so opening the app or naming a
+    /// group never has to scan the faces table.
+    private static let groupSQL = """
+        SELECT s.kind, s.key, p.name, s.photo_count, ph.path, f.x, f.y, f.w, f.h, b.thumb
+        FROM group_summary s
+        JOIN faces f ON f.id = s.cover_face_id
+        JOIN photos ph ON ph.id = f.photo_id
+        LEFT JOIN face_blobs b ON b.face_id = f.id
+        LEFT JOIN people p ON s.kind = 1 AND p.id = s.key
+        WHERE s.kind = ?
+        """
     func namedPeople() -> [Person] {
-        people("""
-        SELECT 1, p.id, p.name, COUNT(DISTINCT f.photo_id),
-               (SELECT ph.path FROM faces f2 JOIN photos ph ON ph.id=f2.photo_id WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.x FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.y FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.w FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.h FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1),
-               (SELECT f2.thumb FROM faces f2 WHERE f2.person_id=p.id ORDER BY f2.det_score*f2.h DESC LIMIT 1)
-        FROM people p JOIN faces f ON f.person_id=p.id GROUP BY p.id ORDER BY p.name COLLATE NOCASE
-        """)
+        people(Self.groupSQL.replacingOccurrences(of: "s.kind = ?", with: "s.kind = 1") + " ORDER BY p.name COLLATE NOCASE")
     }
     /// Unnamed groups, biggest first, so the most valuable ones get named first.
     func unnamedClusters() -> [Person] {
-        people("""
-        SELECT 0, f.cluster_id, NULL, COUNT(DISTINCT f.photo_id), ph.path, f.x, f.y, f.w, f.h, f.thumb, MAX(f.det_score*f.h)
-        FROM faces f JOIN photos ph ON ph.id=f.photo_id
-        WHERE f.person_id IS NULL AND f.cluster_id IS NOT NULL
-        GROUP BY f.cluster_id
-        ORDER BY 4 DESC
-        """)
+        people(Self.groupSQL.replacingOccurrences(of: "s.kind = ?", with: "s.kind = 0") + " ORDER BY s.photo_count DESC")
     }
     func nameCluster(_ cluster: Int, as name: String) {
         var pid = 0
@@ -104,6 +101,15 @@ final class Database {
             pid = Int(sqlite3_last_insert_rowid(db))
         }
         exec("UPDATE faces SET person_id=?, cluster_id=NULL WHERE cluster_id=? AND person_id IS NULL", [pid, cluster])
+        // keep group_summary in step (same logic as mukha.db.refresh_summary)
+        exec("DELETE FROM group_summary WHERE kind=0 AND key=?", [cluster])
+        exec("DELETE FROM group_summary WHERE kind=1 AND key=?", [pid])
+        exec("""
+            INSERT INTO group_summary(kind,key,photo_count,cover_face_id)
+            SELECT 1, person_id, COUNT(DISTINCT photo_id),
+                   (SELECT g.id FROM faces g WHERE g.person_id=f.person_id ORDER BY g.quality DESC LIMIT 1)
+            FROM faces f WHERE person_id=? GROUP BY person_id
+            """, [pid])
     }
 
     // MARK: Photos
