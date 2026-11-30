@@ -1,0 +1,12 @@
+numpy
+pillow
+rawpy
+opencv-python-headless
+insightface
+onnxruntime
+scikit-learn
+scipy
+usearch
+
+[dev]
+pytest
