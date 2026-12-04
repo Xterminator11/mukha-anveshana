@@ -56,4 +56,6 @@ fi
 
 echo "Launching app…"
 cd "$ROOT/app"
+# the app calls the indexer for edits (merge, undo…), search and folder watching
+[ -x "$ROOT/indexer/.venv/bin/mukha" ] && export MUKHA_BIN="$ROOT/indexer/.venv/bin/mukha"
 MUKHA_DB="$DB" exec swift run

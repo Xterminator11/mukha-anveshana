@@ -5,7 +5,7 @@ import numpy as np
 
 from .config import Settings
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Hot table `faces` is kept lean (~60 B/row) so scans, GROUP BYs and index lookups stay in
 # cache; the heavy payloads (2 KB embedding, ~3 KB thumbnail) live in `face_blobs` and are
@@ -34,7 +34,42 @@ CREATE TABLE IF NOT EXISTS group_summary(
   photo_count INTEGER NOT NULL, cover_face_id INTEGER NOT NULL,
   PRIMARY KEY(kind, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value REAL);
+-- v3
+CREATE INDEX IF NOT EXISTS faces_person_photo ON faces(person_id, photo_id);
+CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS actions(            -- undo journal (naming, merging, splitting)
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL,
+  new_person_id INTEGER,                       -- person row created by this action (removed on undo)
+  undone INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS action_faces(
+  action_id INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
+  face_id INTEGER NOT NULL, old_person INTEGER, old_cluster INTEGER);
+CREATE INDEX IF NOT EXISTS action_faces_a ON action_faces(action_id);
+CREATE TABLE IF NOT EXISTS action_people(      -- people rows deleted by an action (merge), restored on undo
+  action_id INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE, person_id INTEGER, name TEXT);
+CREATE TABLE IF NOT EXISTS suggestions(        -- "Is this Ravi?" for an unnamed cluster
+  cluster_id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+  person_id INTEGER REFERENCES people(id) ON DELETE CASCADE,   -- NULL when the name comes from outside (contacts, XMP) and nobody has it yet
+  source TEXT NOT NULL DEFAULT 'named',        -- named | xmp | contacts
+  distance REAL NOT NULL DEFAULT 0, gap_years REAL,   -- gap_years: date gap to the matched face (cross-age match)
+  dismissed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS face_hints(         -- names found in the photo's own metadata (MWG / Lightroom face regions)
+  face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reference_faces(    -- faces of known people from outside the library (Contacts photos)
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, embedding BLOB NOT NULL,
+  UNIQUE(name, source, embedding));
+CREATE TABLE IF NOT EXISTS dup_groups(         -- near-duplicate / burst groups
+  photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL, is_best INTEGER NOT NULL DEFAULT 0, dist INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS dup_groups_g ON dup_groups(group_id);
+CREATE TABLE IF NOT EXISTS xmp_state(          -- which names are already written to each photo's XMP
+  photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE, names TEXT NOT NULL);
 """
+
+# Added in v3 to existing tables (ALTER has no IF NOT EXISTS).
+_V3_COLUMNS = [("photos", "taken_at", "REAL"),      # EXIF capture time (epoch s), file mtime as fallback
+               ("photos", "phash", "INTEGER"),      # 64-bit dHash for duplicate detection
+               ("photos", "size", "INTEGER")]       # bytes, to pick the best of a duplicate group
 
 _SUMMARY_SQL = """
 INSERT INTO group_summary(kind,key,photo_count,cover_face_id)
@@ -43,20 +78,21 @@ SELECT {kind}, {col}, COUNT(DISTINCT photo_id),
 FROM faces f WHERE {where} GROUP BY {col}"""
 
 
-def refresh_summary(con, *, clusters=None, person=None) -> None:
-    """Rebuild group_summary: everything, or just the given clusters / person (after naming)."""
+def refresh_summary(con, *, clusters=None, person=None, persons=None) -> None:
+    """Rebuild group_summary: everything, or just the given clusters / people (after naming, merging…)."""
     cl = "f.person_id IS NULL AND f.cluster_id IS NOT NULL"
-    if clusters is None and person is None:
+    people = [p for p in ([person] if person is not None else []) + list(persons or []) if p is not None]
+    if clusters is None and not people:
         con.execute("DELETE FROM group_summary")
         con.execute(_SUMMARY_SQL.format(kind=0, col="cluster_id", where=cl))
         con.execute(_SUMMARY_SQL.format(kind=1, col="person_id", where="f.person_id IS NOT NULL"))
     else:
-        for c in clusters or []:
+        for c in {int(c) for c in clusters or [] if c is not None}:
             con.execute("DELETE FROM group_summary WHERE kind=0 AND key=?", (c,))
-            con.execute(_SUMMARY_SQL.format(kind=0, col="cluster_id", where=cl + " AND f.cluster_id=%d" % int(c)))
-        if person is not None:
-            con.execute("DELETE FROM group_summary WHERE kind=1 AND key=?", (person,))
-            con.execute(_SUMMARY_SQL.format(kind=1, col="person_id", where="f.person_id=%d" % int(person)))
+            con.execute(_SUMMARY_SQL.format(kind=0, col="cluster_id", where=cl + " AND f.cluster_id=%d" % c))
+        for p in {int(p) for p in people}:
+            con.execute("DELETE FROM group_summary WHERE kind=1 AND key=?", (p,))
+            con.execute(_SUMMARY_SQL.format(kind=1, col="person_id", where="f.person_id=%d" % p))
     con.commit()
 
 
@@ -84,6 +120,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     if con.execute("SELECT 1 FROM sqlite_master WHERE name='faces'").fetchone():
         _migrate_v1(con)
     con.executescript(SCHEMA)
+    for t, c, ty in _V3_COLUMNS:
+        if c not in {r[1] for r in con.execute(f"PRAGMA table_info({t})")}:
+            con.execute(f"ALTER TABLE {t} ADD COLUMN {c} {ty}")
+    con.execute("CREATE INDEX IF NOT EXISTS photos_taken ON photos(taken_at)")
     con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return con
 
