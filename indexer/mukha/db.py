@@ -48,9 +48,16 @@ CREATE INDEX IF NOT EXISTS action_faces_a ON action_faces(action_id);
 CREATE TABLE IF NOT EXISTS action_people(      -- people rows deleted by an action (merge), restored on undo
   action_id INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE, person_id INTEGER, name TEXT);
 CREATE TABLE IF NOT EXISTS suggestions(        -- "Is this Ravi?" for an unnamed cluster
-  cluster_id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
-  distance REAL NOT NULL, gap_years REAL,      -- gap_years: age/date gap to the matched face (cross-age match)
+  cluster_id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+  person_id INTEGER REFERENCES people(id) ON DELETE CASCADE,   -- NULL when the name comes from outside (contacts, XMP) and nobody has it yet
+  source TEXT NOT NULL DEFAULT 'named',        -- named | xmp | contacts
+  distance REAL NOT NULL DEFAULT 0, gap_years REAL,   -- gap_years: date gap to the matched face (cross-age match)
   dismissed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS face_hints(         -- names found in the photo's own metadata (MWG / Lightroom face regions)
+  face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reference_faces(    -- faces of known people from outside the library (Contacts photos)
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, embedding BLOB NOT NULL,
+  UNIQUE(name, source, embedding));
 CREATE TABLE IF NOT EXISTS dup_groups(         -- near-duplicate / burst groups
   photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
   group_id INTEGER NOT NULL, is_best INTEGER NOT NULL DEFAULT 0, dist INTEGER NOT NULL DEFAULT 0);

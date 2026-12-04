@@ -239,3 +239,57 @@ def _jpeg_size(path: Path) -> tuple[int, int]:
     from PIL import Image
     with Image.open(path) as im:
         return im.size
+
+
+# ---------------------------------------------------------------- reading existing face regions
+def read_regions(path: Path) -> list[dict]:
+    """Named face regions already in the photo's metadata (Lightroom, digiKam, Photos exports…): MWG
+    `mwg-rs:Regions` in a sidecar (`IMG.xmp` or `IMG.jpg.xmp`) or embedded in a JPEG. Normalised, centre-based."""
+    blobs = []
+    for side in (path.with_suffix(".xmp"), path.with_name(path.name + ".xmp")):
+        if side.exists():
+            blobs.append(side.read_bytes())
+    if path.suffix.lower() in (".jpg", ".jpeg"):
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)           # XMP sits in the first segments
+        x = jpeg_read_xmp(head)
+        if x:
+            blobs.append(x)
+    out = []
+    for blob in blobs:
+        try:
+            root = _parse_keeping_prefixes(_strip_xpacket(blob))
+        except ET.ParseError:
+            continue
+        for holder in root.iter():
+            area = holder.find(q("mwg-rs:Area"))
+            if area is None:
+                continue
+            nm = holder.get(q("mwg-rs:Name")) or (holder.find(q("mwg-rs:Name")).text if holder.find(q("mwg-rs:Name")) is not None else None)
+            ty = holder.get(q("mwg-rs:Type")) or (holder.find(q("mwg-rs:Type")).text if holder.find(q("mwg-rs:Type")) is not None else "Face")
+            try:
+                g = lambda k: float(area.get(q("stArea:" + k)))
+                if nm and nm.strip() and ty == "Face":
+                    out.append({"name": nm.strip(), "cx": g("x"), "cy": g("y"), "w": g("w"), "h": g("h")})
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def import_hints(con, photo_id: int, path: Path) -> int:
+    """Attach region names to the detected faces of one photo (a face takes the region its centre falls in)."""
+    try:
+        regions = read_regions(path)
+    except Exception:
+        return 0
+    if not regions:
+        return 0
+    n = 0
+    for fid, x, y, w, h in con.execute("SELECT id,x,y,w,h FROM faces WHERE photo_id=?", (photo_id,)).fetchall():
+        cx, cy = x + w / 2, y + h / 2
+        inside = [r for r in regions if abs(cx - r["cx"]) <= r["w"] / 2 and abs(cy - r["cy"]) <= r["h"] / 2]
+        if inside:
+            r = min(inside, key=lambda r: (cx - r["cx"]) ** 2 + (cy - r["cy"]) ** 2)
+            con.execute("INSERT OR REPLACE INTO face_hints(face_id,name) VALUES(?,?)", (fid, r["name"]))
+            n += 1
+    return n

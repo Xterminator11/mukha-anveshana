@@ -81,6 +81,7 @@ def index_paths(con, paths, engine, log=print) -> int:
             con.execute("DELETE FROM photos WHERE id=?", (row[0],))
         pid = con.execute("INSERT INTO photos(path,mtime,width,height,taken_at,phash,size) VALUES(?,?,?,?,?,?,?)",
                           (str(p), mtime, w, h, taken or mtime, dhash(rgb), p.stat().st_size)).lastrowid
+        stored_here = 0
         for (x, y, fw, fh), score, sharp, emb, thumb in engine.analyze(rgb):
             if keep_face(fh, h, score, sharp, s):
                 fid = con.execute(
@@ -88,6 +89,10 @@ def index_paths(con, paths, engine, log=print) -> int:
                     (pid, x / w, y / h, fw / w, fh / h, score, sharp, score * fh / h)).lastrowid
                 con.execute("INSERT INTO face_blobs(face_id,embedding,thumb) VALUES(?,?,?)", (fid, emb_to_blob(emb), thumb))
                 stored += 1
+                stored_here += 1
+        if stored_here:
+            from .xmp import import_hints
+            import_hints(con, pid, p)
         con.commit()
         progress()
     progress(force=True)

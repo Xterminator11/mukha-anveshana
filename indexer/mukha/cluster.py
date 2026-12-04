@@ -168,44 +168,89 @@ def assign_new(con, s: Settings) -> int:
     return len(ids)
 
 
-def compute_suggestions(con, s: Settings) -> int:
-    """For each unnamed group find the closest already-named person ("Is this Ravi?").
+def _person_ids(con) -> dict[str, int]:
+    return {n.lower(): i for i, n in con.execute("SELECT id, name FROM people WHERE name IS NOT NULL")}
 
-    Matches may be looser when the two photos are years apart: the same person as a child and as an
-    adult looks different to the model, so the allowed distance grows with the date gap (capped).
-    Suggestions are never applied automatically; confirming one adds the group to the person, and the
-    newly named faces then act as stepping stones for the next age.
+
+def _reference_index(con):
+    rows = con.execute("SELECT name, embedding FROM reference_faces").fetchall()
+    if not rows:
+        return None, []
+    return _index(_norm(np.frombuffer(b"".join(r[1] for r in rows), np.float32).reshape(len(rows), -1))), [r[0] for r in rows]
+
+
+def compute_suggestions(con, s: Settings) -> int:
+    """Suggest a name ("Is this Ravi?") for every unnamed group, from three on-device sources:
+
+    1. xmp      names already in the photos' own metadata (Lightroom / MWG face regions) — most trusted
+    2. named    faces you already named. Allowed distance grows with the date gap between the two photos
+                (capped): the same person as a child and as an adult looks different to the model.
+    3. contacts reference faces from Contacts photos (see `mukha contacts`)
+
+    Suggestions are never applied automatically. Confirming one names the group; those faces then become
+    stepping stones for matching the same person at other ages.
     """
-    n_ids, n_key, n_emb = load_exemplars(con, "person", NAMED_EXEMPLARS)
     c_ids, c_key, c_emb = load_exemplars(con, "cluster", CLUSTER_EXEMPLARS)
     live = {r[0] for r in con.execute("SELECT key FROM group_summary WHERE kind=0")}
+    pid_of = _person_ids(con)
+    best: dict[int, tuple] = {}          # cluster -> (rank, name, person_id, source, distance, gap_years)
+
+    # 1. names from metadata: majority name among a group's hinted faces
+    votes: dict[int, dict[str, int]] = {}
+    for cl, name, n in con.execute(
+            "SELECT f.cluster_id, h.name, COUNT(*) FROM face_hints h JOIN faces f ON f.id=h.face_id "
+            "WHERE f.person_id IS NULL AND f.cluster_id IS NOT NULL GROUP BY 1,2"):
+        votes.setdefault(cl, {})[name] = n
+    for cl, v in votes.items():
+        if cl in live:
+            name = max(v, key=v.get)
+            best[cl] = (-1.0, name, pid_of.get(name.lower()), "xmp", 0.0, None)
+
+    if len(c_ids):
+        when = {}
+        def dates(ids):
+            ids = list(ids)
+            for i in range(0, len(ids), 500):
+                ch = ids[i:i + 500]
+                when.update(con.execute(f"SELECT f.id, p.taken_at FROM faces f JOIN photos p ON p.id=f.photo_id WHERE f.id IN ({','.join('?' * len(ch))})", ch))
+        # 2. already-named people, with age slack
+        n_ids, n_key, n_emb = load_exemplars(con, "person", NAMED_EXEMPLARS)
+        if len(n_ids):
+            near, dist = _nearest(_index(n_emb), c_emb)
+            dates(set(c_ids.tolist()) | set(n_ids[near].tolist()))
+            names = dict(con.execute("SELECT id, name FROM people"))
+            for i in range(len(c_ids)):
+                cl = int(c_key[i])
+                if cl not in live:
+                    continue
+                a, b = when.get(int(c_ids[i])), when.get(int(n_ids[near[i]]))
+                gap = abs(a - b) / (365.25 * 86400) if a and b else None
+                allowed = s.suggest_distance + (min(s.age_slack_max, s.age_slack_per_year * gap) if gap else 0)
+                margin = float(dist[i]) - allowed
+                if margin <= 0 and (cl not in best or margin < best[cl][0]):
+                    pid = int(n_key[near[i]])
+                    best[cl] = (margin, names[pid], pid, "named", float(dist[i]), gap)
+        # 3. reference faces (Contacts)
+        ref_ix, ref_names = _reference_index(con)
+        if ref_ix is not None:
+            near, dist = _nearest(ref_ix, c_emb)
+            for i in range(len(c_ids)):
+                cl = int(c_key[i])
+                margin = float(dist[i]) - s.suggest_distance
+                if cl in live and margin <= 0 and (cl not in best or margin < best[cl][0]):
+                    nm = ref_names[near[i]]
+                    best[cl] = (margin, nm, pid_of.get(nm.lower()), "contacts", float(dist[i]), None)
+
     con.execute("DELETE FROM suggestions WHERE cluster_id NOT IN (SELECT key FROM group_summary WHERE kind=0)")
-    if len(n_ids) == 0 or len(c_ids) == 0:
-        con.commit()
-        return 0
-    near, dist = _nearest(_index(n_emb), c_emb)
-    when = {}
-    need = list(set(c_ids.tolist()) | set(n_ids[near].tolist()))
-    for i in range(0, len(need), 500):
-        ch = need[i:i + 500]
-        when.update(con.execute(f"SELECT f.id, p.taken_at FROM faces f JOIN photos p ON p.id=f.photo_id WHERE f.id IN ({','.join('?' * len(ch))})", ch))
-    best: dict[int, tuple] = {}     # cluster -> (margin, dist, person, gap_years)
-    for i in range(len(c_ids)):
-        cl = int(c_key[i])
-        if cl not in live:
-            continue
-        a, b = when.get(int(c_ids[i])), when.get(int(n_ids[near[i]]))
-        gap = abs(a - b) / (365.25 * 86400) if a and b else None
-        allowed = s.suggest_distance + (min(s.age_slack_max, s.age_slack_per_year * gap) if gap else 0)
-        margin = float(dist[i]) - allowed
-        if margin <= 0 and (cl not in best or margin < best[cl][0]):
-            best[cl] = (margin, float(dist[i]), int(n_key[near[i]]), gap)
-    for cl, (_, d, pid, gap) in best.items():
-        con.execute("""INSERT INTO suggestions(cluster_id,person_id,distance,gap_years) VALUES(?,?,?,?)
+    if best:
+        con.execute("DELETE FROM suggestions WHERE cluster_id NOT IN (%s)" % ",".join(str(int(c)) for c in best))
+    else:
+        con.execute("DELETE FROM suggestions")
+    for cl, (_, name, pid, src, d, gap) in best.items():
+        con.execute("""INSERT INTO suggestions(cluster_id,name,person_id,source,distance,gap_years) VALUES(?,?,?,?,?,?)
                        ON CONFLICT(cluster_id) DO UPDATE SET distance=excluded.distance, gap_years=excluded.gap_years,
-                         dismissed=CASE WHEN person_id=excluded.person_id THEN dismissed ELSE 0 END, person_id=excluded.person_id""",
-                    (cl, pid, d, gap))
-    con.execute("DELETE FROM suggestions WHERE cluster_id NOT IN (%s)" % ",".join(str(int(c)) for c in best) if best
-                else "DELETE FROM suggestions")
+                         source=excluded.source, person_id=excluded.person_id,
+                         dismissed=CASE WHEN lower(name)=lower(excluded.name) THEN dismissed ELSE 0 END, name=excluded.name""",
+                    (cl, name, pid, src, d, gap))
     con.commit()
     return len(best)

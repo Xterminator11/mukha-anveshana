@@ -355,3 +355,77 @@ def test_v2_database_upgrades_in_place(tmp_path):
     cols = {r[1] for r in c.execute("PRAGMA table_info(photos)")}
     assert {"taken_at", "phash", "size"} <= cols
     assert c.execute("SELECT COUNT(*) FROM actions").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------- suggestions from metadata and contacts
+LR_SIDECAR = b'''<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+ xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions stDim:w="200" stDim:h="200" stDim:unit="pixel"/>
+<mwg-rs:RegionList><rdf:Bag>
+<rdf:li><rdf:Description mwg-rs:Name="Asha" mwg-rs:Type="Face"><mwg-rs:Area stArea:x="0.5" stArea:y="0.5" stArea:w="0.4" stArea:h="0.4" stArea:unit="normalized"/></rdf:Description></rdf:li>
+<rdf:li><rdf:Description mwg-rs:Name="A pet" mwg-rs:Type="Pet"><mwg-rs:Area stArea:x="0.1" stArea:y="0.1" stArea:w="0.1" stArea:h="0.1" stArea:unit="normalized"/></rdf:Description></rdf:li>
+</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>'''
+
+
+def test_read_regions_lightroom_and_our_own_output(tmp_path):
+    img = tmp_path / "a.cr3"; img.write_bytes(b"x")
+    (tmp_path / "a.xmp").write_bytes(LR_SIDECAR)
+    assert xmp.read_regions(img) == [{"name": "Asha", "cx": .5, "cy": .5, "w": .4, "h": .4}]   # pets ignored
+    mine = tmp_path / "b.cr3"; mine.write_bytes(b"x")
+    (tmp_path / "b.xmp").write_bytes(xmp.merge_xmp(None, ["Mom"], [{"name": "Mom", "cx": .3, "cy": .4, "w": .1, "h": .2}], (10, 10), []))
+    assert xmp.read_regions(mine)[0]["name"] == "Mom"
+
+
+def test_metadata_names_become_suggestions_even_for_unknown_people(con, tmp_path):
+    from mukha.scan import index_paths
+    con.execute("INSERT INTO settings VALUES('strictness',0)"); con.commit()
+    paths = []
+    for i in range(3):
+        p = tmp_path / f"a{i}.jpg"
+        Image.new("RGB", (200, 200), FakeEngine.COLOURS["a"]).save(p, "JPEG", quality=95)
+        (tmp_path / f"a{i}.xmp").write_bytes(LR_SIDECAR) if i < 2 else None     # two of three photos already labelled in Lightroom
+        paths.append(p)
+    index_paths(con, paths, FakeEngine(), log=lambda *_: None)
+    assert con.execute("SELECT COUNT(*) FROM face_hints").fetchone()[0] == 0     # FakeEngine face box (10..50px) is outside Asha's region
+    # move the detected face under Asha's region and re-import
+    con.execute("UPDATE faces SET x=.4, y=.4, w=.2, h=.2")
+    for pid, path in con.execute("SELECT id, path FROM photos").fetchall():
+        xmp.import_hints(con, pid, Path(path))
+    assert con.execute("SELECT COUNT(*) FROM face_hints").fetchone()[0] == 2
+    cluster.recluster(con, Settings())
+    assert cluster.compute_suggestions(con, Settings()) == 1
+    row = con.execute("SELECT name, person_id, source FROM suggestions").fetchone()
+    assert row == ("Asha", None, "xmp")                                           # nobody named Asha yet: still offered
+
+
+def test_contact_photo_suggestion_and_folder_reader(con, tmp_path):
+    from mukha import contacts
+    ref = tmp_path / "refs"; ref.mkdir()
+    Image.new("RGB", (80, 80), FakeEngine.COLOURS["b"]).save(ref / "Ravi_Kumar 2.jpg")
+    Image.new("RGB", (80, 80), (1, 2, 3)).save(ref / "Nobody.jpg")          # no face found: ignored
+    items = contacts.read_folder(str(ref))
+    assert [n for n, _ in items] == ["Nobody", "Ravi Kumar"]
+    assert contacts.add_references(con, items, FakeEngine(), "folder", log=lambda *_: None) == 1
+    for _ in range(3): add_face(con, CENTERS["b"] / np.linalg.norm(CENTERS["b"]) + rng.normal(scale=.01, size=D))
+    cluster.recluster(con, Settings())
+    assert cluster.compute_suggestions(con, Settings()) == 1
+    assert con.execute("SELECT name, source FROM suggestions").fetchone() == ("Ravi Kumar", "contacts")
+    # once a person called Ravi Kumar exists the suggestion points at them
+    pid = con.execute("INSERT INTO people(name) VALUES('ravi kumar')").lastrowid; con.commit()
+    cluster.compute_suggestions(con, Settings())
+    assert con.execute("SELECT person_id FROM suggestions").fetchone()[0] == pid
+
+
+def test_macos_contacts_reader_on_synthetic_db(tmp_path):
+    from mukha import contacts
+    d = tmp_path / "Sources" / "X"; d.mkdir(parents=True)
+    c = sqlite3.connect(d / "AddressBook-v22.abcddb")
+    c.execute("CREATE TABLE ZABCDRECORD(ZFIRSTNAME TEXT, ZLASTNAME TEXT, ZUNIQUEID TEXT, ZIMAGEDATA BLOB, ZTHUMBNAILIMAGEDATA BLOB)")
+    import io
+    buf = io.BytesIO(); Image.new("RGB", (8, 8)).save(buf, "JPEG")
+    c.execute("INSERT INTO ZABCDRECORD VALUES('Ravi','K','U1:ABPerson',NULL,?)", (b"\x01" + buf.getvalue(),))
+    c.execute("INSERT INTO ZABCDRECORD VALUES('No','Photo','U2:ABPerson',NULL,NULL)")
+    c.commit(); c.close()
+    got = contacts.read_macos_contacts(str(tmp_path))
+    assert [n for n, _ in got] == ["Ravi K"] and got[0][1][:3] == b"\xff\xd8\xff"

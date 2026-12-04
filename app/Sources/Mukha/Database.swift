@@ -12,7 +12,43 @@ struct Person: Identifiable, Hashable {
     var id: Kind { kind }
 }
 
-struct PhotoItem: Identifiable, Hashable { let id: Int; let path: String }
+struct PhotoItem: Identifiable, Hashable {
+    let id: Int
+    let path: String
+    var takenAt: Double? = nil      // epoch seconds (EXIF capture time, file date as fallback)
+    var isBest: Bool = false        // duplicate groups: the copy we would keep
+
+    var date: Date? { takenAt.map { Date(timeIntervalSince1970: $0) } }
+}
+
+/// "Is this Ravi?" — a likely name for an unnamed group.
+struct Suggestion: Hashable {
+    let clusterId: Int
+    let personId: Int
+    let name: String
+    let gapYears: Double?           // photos are this many years apart: probably the same person at another age
+}
+
+struct DuplicateGroup: Identifiable, Hashable {
+    let id: Int
+    var photos: [PhotoItem]
+}
+
+/// Reference to a group, used for drag & drop: "person:12" or "cluster:5".
+enum GroupRef: Hashable {
+    case person(Int), cluster(Int)
+    var token: String {
+        switch self { case .person(let i): return "person:\(i)"; case .cluster(let i): return "cluster:\(i)" }
+    }
+    init?(token: String) {
+        let parts = token.split(separator: ":")
+        guard parts.count == 2, let n = Int(parts[1]) else { return nil }
+        switch parts[0] { case "person": self = .person(n); case "cluster": self = .cluster(n); default: return nil }
+    }
+}
+extension Person {
+    var ref: GroupRef { switch kind { case .named(let i): return .person(i); case .cluster(let i): return .cluster(i) } }
+}
 
 /// Read/write access to the indexer's SQLite DB (the Python side owns the schema).
 final class Database {
@@ -93,33 +129,70 @@ final class Database {
     func unnamedClusters() -> [Person] {
         people(Self.groupSQL.replacingOccurrences(of: "s.kind = ?", with: "s.kind = 0") + " ORDER BY s.photo_count DESC")
     }
-    func nameCluster(_ cluster: Int, as name: String) {
-        var pid = 0
-        rows("SELECT id FROM people WHERE name=?", [name]) { pid = Int(sqlite3_column_int64($0, 0)) }
-        if pid == 0 {
-            exec("INSERT INTO people(name) VALUES(?)", [name])
-            pid = Int(sqlite3_last_insert_rowid(db))
-        }
-        exec("UPDATE faces SET person_id=?, cluster_id=NULL WHERE cluster_id=? AND person_id IS NULL", [pid, cluster])
-        // keep group_summary in step (same logic as mukha.db.refresh_summary)
-        exec("DELETE FROM group_summary WHERE kind=0 AND key=?", [cluster])
-        exec("DELETE FROM group_summary WHERE kind=1 AND key=?", [pid])
-        exec("""
-            INSERT INTO group_summary(kind,key,photo_count,cover_face_id)
-            SELECT 1, person_id, COUNT(DISTINCT photo_id),
-                   (SELECT g.id FROM faces g WHERE g.person_id=f.person_id ORDER BY g.quality DESC LIMIT 1)
-            FROM faces f WHERE person_id=? GROUP BY person_id
-            """, [pid])
-    }
-
     // MARK: Photos
     func photos(for p: Person) -> [PhotoItem] {
-        let (col, key): (String, Int) = { if case .named(let i) = p.kind { return ("person_id", i) } else if case .cluster(let i) = p.kind { return ("cluster_id", i) }; return ("", 0) }()
+        let (col, key): (String, Int) = {
+            switch p.kind {
+            case .named(let i): return ("person_id", i)
+            case .cluster(let i): return ("cluster_id", i)
+            }
+        }()
         var out: [PhotoItem] = []
-        rows("SELECT DISTINCT ph.id, ph.path FROM faces f JOIN photos ph ON ph.id=f.photo_id WHERE f.\(col)=? ORDER BY ph.path", [key]) {
-            out.append(PhotoItem(id: Int(sqlite3_column_int64($0, 0)), path: text($0, 1) ?? ""))
+        rows("""
+            SELECT ph.id, ph.path, ph.taken_at FROM photos ph
+            WHERE ph.id IN (SELECT photo_id FROM faces WHERE \(col)=?) ORDER BY ph.taken_at, ph.path
+            """, [key]) {
+            out.append(PhotoItem(id: Int(sqlite3_column_int64($0, 0)), path: text($0, 1) ?? "",
+                                 takenAt: sqlite3_column_type($0, 2) == SQLITE_NULL ? nil : sqlite3_column_double($0, 2)))
         }
         return out
+    }
+
+    // MARK: Suggestions, duplicates, undo
+    /// Open name suggestions, keyed by unnamed-group id.
+    func suggestions() -> [Int: Suggestion] {
+        var out: [Int: Suggestion] = [:]
+        rows("""
+            SELECT s.cluster_id, s.person_id, p.name, s.gap_years FROM suggestions s
+            JOIN people p ON p.id = s.person_id WHERE s.dismissed = 0
+            """) {
+            let c = Int(sqlite3_column_int64($0, 0))
+            out[c] = Suggestion(clusterId: c, personId: Int(sqlite3_column_int64($0, 1)), name: text($0, 2) ?? "",
+                                gapYears: sqlite3_column_type($0, 3) == SQLITE_NULL ? nil : sqlite3_column_double($0, 3))
+        }
+        return out
+    }
+    func dismissSuggestion(cluster: Int) { exec("UPDATE suggestions SET dismissed=1 WHERE cluster_id=?", [cluster]) }
+
+    /// The biggest duplicate / burst groups first (capped: the list is for review, not completeness).
+    func duplicateGroups(limit: Int = 300) -> [DuplicateGroup] {
+        var order: [Int] = [], byId: [Int: [PhotoItem]] = [:]
+        rows("""
+            WITH top AS (SELECT group_id FROM dup_groups GROUP BY group_id ORDER BY COUNT(*) DESC, group_id LIMIT ?)
+            SELECT d.group_id, ph.id, ph.path, ph.taken_at, d.is_best FROM dup_groups d
+            JOIN top ON top.group_id = d.group_id JOIN photos ph ON ph.id = d.photo_id
+            ORDER BY d.group_id, d.is_best DESC, ph.taken_at
+            """, [limit]) {
+            let g = Int(sqlite3_column_int64($0, 0))
+            if byId[g] == nil { order.append(g) }
+            byId[g, default: []].append(PhotoItem(
+                id: Int(sqlite3_column_int64($0, 1)), path: text($0, 2) ?? "",
+                takenAt: sqlite3_column_type($0, 3) == SQLITE_NULL ? nil : sqlite3_column_double($0, 3),
+                isBest: sqlite3_column_int($0, 4) == 1))
+        }
+        return order.map { DuplicateGroup(id: $0, photos: byId[$0] ?? []) }
+    }
+    func duplicateGroupCount() -> Int {
+        var n = 0
+        rows("SELECT COUNT(DISTINCT group_id) FROM dup_groups") { n = Int(sqlite3_column_int64($0, 0)) }
+        return n
+    }
+
+    /// Label of the edit ⌘-undo would revert, if any.
+    func lastActionLabel() -> String? {
+        var label: String?
+        rows("SELECT label FROM actions WHERE undone=0 ORDER BY id DESC LIMIT 1") { label = text($0, 0) }
+        return label
     }
 
     // MARK: Settings (admin panel)

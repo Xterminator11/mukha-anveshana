@@ -47,6 +47,9 @@ def main(argv=None):
     sub.add_parser("undo", help="undo the last naming/merge/split")
     se = sub.add_parser("search", help='e.g. "Mom AND Dad"'); se.add_argument("query")
     xm = sub.add_parser("xmp", help="write names into XMP sidecars (and JPEGs with --embed-jpeg)"); xm.add_argument("--embed-jpeg", action="store_true")
+    ct = sub.add_parser("contacts", help="use Contacts photos (or a folder of 'Name.jpg' portraits) to suggest names")
+    ct.add_argument("--folder")
+    sub.add_parser("import-hints", help="read existing face names (Lightroom/MWG XMP) for photos indexed earlier")
     wa = sub.add_parser("watch", help="index new photos as they arrive"); wa.add_argument("folders", nargs="*")
     st = sub.add_parser("set"); st.add_argument("key"); st.add_argument("value", type=float)
     a = ap.parse_args(argv)
@@ -95,6 +98,22 @@ def main(argv=None):
     elif a.cmd == "xmp":
         from . import xmp
         _out(xmp.write_all(con, 1 if a.embed_jpeg else int(s.xmp_mode)))
+    elif a.cmd == "contacts":
+        from . import cluster, contacts
+        from .faces import FaceEngine
+        items = contacts.read_folder(a.folder) if a.folder else contacts.read_macos_contacts()
+        if not items:
+            sys.exit("No contact photos found." + ("" if a.folder else " Give Terminal Full Disk Access, or export photos and use --folder."))
+        n = contacts.add_references(con, items, FaceEngine(), "folder" if a.folder else "contacts")
+        _out({"references": n, "suggestions": cluster.compute_suggestions(con, s)})
+    elif a.cmd == "import-hints":
+        from pathlib import Path
+        from . import cluster, xmp
+        n = 0
+        for pid, path in con.execute("SELECT id, path FROM photos WHERE id IN (SELECT photo_id FROM faces)").fetchall():
+            n += xmp.import_hints(con, pid, Path(path))
+        con.commit()
+        _out({"hints": n, "suggestions": cluster.compute_suggestions(con, s)})
     elif a.cmd == "watch":
         from . import watch as watchmod
         from .faces import FaceEngine
