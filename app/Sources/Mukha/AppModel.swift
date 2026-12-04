@@ -80,12 +80,13 @@ final class AppModel: ObservableObject {
         }
         return (String(q[..<cut]), String(q[cut...]).trimmingCharacters(in: .whitespaces))
     }
-    /// Players for the search bar's autocomplete: finishes the last name in the query.
-    var completions: [(completion: String, name: String)] {
+    /// Autocomplete for the search bar: finishes the last name typed in the query.
+    struct Completion: Identifiable { let completion: String; let name: String; var id: String { completion } }
+    var completions: [Completion] {
         let (head, term) = splitLastTerm(query)
         let hits = term.isEmpty ? named : named.filter { $0.name?.localizedCaseInsensitiveContains(term) == true }
         let glue = (head.isEmpty || head.hasSuffix(" ")) ? "" : " "
-        return hits.prefix(6).compactMap { p in p.name.map { (head + glue + $0, $0) } }
+        return hits.prefix(6).compactMap { p in p.name.map { Completion(completion: head + glue + $0, name: $0) } }
     }
     /// People grid filter: a plain name narrows the grid; a multi-name query waits for Return.
     var filtered: [Person] {
@@ -173,6 +174,16 @@ final class AppModel: ObservableObject {
         Task {
             do { try await indexer.writeMetadata(); toast = Toast(text: "Names written to photo metadata") }
             catch { toast = Toast(text: error.localizedDescription) }
+        }
+    }
+    /// Contacts photos / metadata face names -> "Is this …?" suggestions. All local.
+    func suggestFromContacts() { runIndexer(["contacts"], done: "Compared faces with your Contacts photos", fail: "Couldn't read Contacts photos. Give Terminal Full Disk Access (Privacy & Security), then try again.") }
+    func suggestFromMetadata() { runIndexer(["import-hints"], done: "Read names from photo metadata", fail: "Couldn't read photo metadata.") }
+    private func runIndexer(_ args: [String], done: String, fail: String) {
+        Task {
+            do { _ = try await indexer.run(args); reload(); toast = Toast(text: done) }
+            catch IndexerError.notFound { toast = Toast(text: IndexerError.notFound.localizedDescription) }
+            catch { toast = Toast(text: fail) }
         }
     }
     func refreshDuplicates() {

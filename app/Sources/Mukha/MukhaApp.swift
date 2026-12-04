@@ -16,6 +16,14 @@ struct MukhaApp: App {
     var body: some Scene {
         WindowGroup { ContentView().environmentObject(model).frame(minWidth: 900, minHeight: 600) }
             .windowToolbarStyle(.unified)
+            .commands {
+                // Edit ▸ Undo is left alone so it keeps working inside text fields.
+                CommandGroup(after: .undoRedo) {
+                    Button(model.undoLabel.map { "Undo \($0)" } ?? "Undo Last Edit") { model.undo() }
+                        .keyboardShortcut("z", modifiers: [.command, .option])
+                        .disabled(model.undoLabel == nil)
+                }
+            }
         Settings { AdminView().environmentObject(model) }   // ⌘, opens the admin panel
     }
 }

@@ -24,8 +24,8 @@ struct PhotoItem: Identifiable, Hashable {
 /// "Is this Ravi?" — a likely name for an unnamed group.
 struct Suggestion: Hashable {
     let clusterId: Int
-    let personId: Int
     let name: String
+    let source: String              // "named" (already-named face), "xmp" (photo metadata), "contacts"
     let gapYears: Double?           // photos are this many years apart: probably the same person at another age
 }
 
@@ -153,11 +153,11 @@ final class Database {
     func suggestions() -> [Int: Suggestion] {
         var out: [Int: Suggestion] = [:]
         rows("""
-            SELECT s.cluster_id, s.person_id, p.name, s.gap_years FROM suggestions s
-            JOIN people p ON p.id = s.person_id WHERE s.dismissed = 0
+            SELECT s.cluster_id, s.name, s.source, s.gap_years FROM suggestions s
+            WHERE s.dismissed = 0 AND s.cluster_id IN (SELECT key FROM group_summary WHERE kind = 0)
             """) {
             let c = Int(sqlite3_column_int64($0, 0))
-            out[c] = Suggestion(clusterId: c, personId: Int(sqlite3_column_int64($0, 1)), name: text($0, 2) ?? "",
+            out[c] = Suggestion(clusterId: c, name: text($0, 1) ?? "", source: text($0, 2) ?? "named",
                                 gapYears: sqlite3_column_type($0, 3) == SQLITE_NULL ? nil : sqlite3_column_double($0, 3))
         }
         return out
