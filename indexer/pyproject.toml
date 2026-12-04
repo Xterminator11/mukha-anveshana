@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Local, private face indexer for photo libraries (JPEG + RAW)"
 requires-python = ">=3.11"
 dependencies = [
-  "numpy",
+  "numpy>=2.0",       # np.bitwise_count for duplicate search
   "pillow",
   "rawpy",            # RAW decoding
   "opencv-python-headless",
@@ -12,6 +12,7 @@ dependencies = [
   "onnxruntime",      # CoreML provider used on Apple Silicon
   "scikit-learn",     # exact clustering for small libraries
   "scipy",            # connected components for the kNN-graph clustering
+  "watchdog",         # FSEvents folder watching
   "usearch",          # HNSW vector index (arm64 wheels): neighbour search at 400K+ faces
 ]
 [project.optional-dependencies]

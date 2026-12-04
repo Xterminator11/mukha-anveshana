@@ -1,9 +1,9 @@
 import sys
 import time
+from pathlib import Path
 
 from .db import emb_to_blob, load_settings
-from .images import iter_images
-from .images import load_rgb
+from .images import dhash, iter_images, load_rgb_dated
 from .quality import keep_face
 
 
@@ -14,11 +14,30 @@ def _fmt(sec: float) -> str:
 
 def scan(con, roots, engine, log=print) -> int:
     """Index new/changed images with live progress. Returns number of faces stored."""
-    s = load_settings(con)
     log("Finding images…")
+    for r in roots:     # remembered so the folder watcher knows what to watch
+        con.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (str(Path(r).expanduser().resolve()),))
+    con.commit()
     paths = list(iter_images(roots))
+    log(f"Found {len(paths)} images.")
+    return index_paths(con, paths, engine, log)
+
+
+def _backfill(con, row, p, mtime) -> None:
+    """Unchanged photo from before v3: record capture time / hash / size without re-running the face model."""
+    try:
+        rgb, taken = load_rgb_dated(p, 256)
+        con.execute("UPDATE photos SET taken_at=?, phash=?, size=? WHERE id=?",
+                    (taken or mtime, dhash(rgb), p.stat().st_size, row[0]))
+    except Exception:
+        con.execute("UPDATE photos SET taken_at=?, size=? WHERE id=?", (mtime, p.stat().st_size, row[0]))
+
+
+def index_paths(con, paths, engine, log=print) -> int:
+    """Index these image files (new or changed ones only). Returns number of faces stored."""
+    s = load_settings(con)
+    paths = list(paths)
     total = len(paths)
-    log(f"Found {total} images.")
     tty = sys.stderr.isatty()
     stored = done = skipped = 0
     t0 = time.time()
@@ -42,13 +61,16 @@ def scan(con, roots, engine, log=print) -> int:
     for p in paths:
         done += 1
         mtime = p.stat().st_mtime
-        row = con.execute("SELECT id, mtime FROM photos WHERE path=?", (str(p),)).fetchone()
+        row = con.execute("SELECT id, mtime, phash IS NULL FROM photos WHERE path=?", (str(p),)).fetchone()
         if row and row[1] == mtime:
             skipped += 1
+            if row[2]:
+                _backfill(con, row, p, mtime)
+                con.commit()
             progress()
             continue
         try:
-            rgb = load_rgb(p)
+            rgb, taken = load_rgb_dated(p)
         except Exception as e:  # unreadable file: skip, keep going
             sys.stderr.write("\n") if tty else None
             log(f"skip {p}: {e}")
@@ -57,7 +79,8 @@ def scan(con, roots, engine, log=print) -> int:
         h, w = rgb.shape[:2]
         if row:
             con.execute("DELETE FROM photos WHERE id=?", (row[0],))
-        pid = con.execute("INSERT INTO photos(path,mtime,width,height) VALUES(?,?,?,?)", (str(p), mtime, w, h)).lastrowid
+        pid = con.execute("INSERT INTO photos(path,mtime,width,height,taken_at,phash,size) VALUES(?,?,?,?,?,?,?)",
+                          (str(p), mtime, w, h, taken or mtime, dhash(rgb), p.stat().st_size)).lastrowid
         for (x, y, fw, fh), score, sharp, emb, thumb in engine.analyze(rgb):
             if keep_face(fh, h, score, sharp, s):
                 fid = con.execute(

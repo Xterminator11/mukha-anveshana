@@ -14,6 +14,13 @@ class Settings:
     strictness: float = 0.5          # admin-panel dial, 0..1
     cluster_distance: float = 0.60   # cosine distance threshold for grouping
     auto_assign_distance: float = 0.45  # match to a named person
+    suggest_distance: float = 0.60   # "Is this Ravi?" — looser than auto-assign, always needs a confirm
+    age_slack_per_year: float = 0.02  # extra tolerance per year between the two photos (same person, older/younger)
+    age_slack_max: float = 0.10
+    dup_distance: float = 6          # max dHash Hamming distance (of 64 bits) to call photos near-duplicates
+    dup_window_s: float = 120        # burst shots are compared only if taken within this many seconds
+    xmp_mode: float = 0              # 0 = RAW sidecars only, 1 = also embed names into JPEGs
+    auto_watch: float = 0            # 1 = app keeps watching folders and indexes new photos
 
     @property
     def min_face_ratio(self) -> float:
